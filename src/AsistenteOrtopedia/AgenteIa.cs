@@ -28,9 +28,12 @@ public static class Tienda
 }
 
 public sealed partial class AgenteClaude(
-    AnthropicClient cliente, ICatalogo catalogo, IOptions<OpcionesIa> opciones, IOptions<OpcionesTienda> tienda,
-    ILogger<AgenteClaude> log) : IAgenteIa
+    AnthropicClient cliente, ICatalogo catalogo, HerramientasTienda herramientas, IOptions<OpcionesIa> opciones,
+    IOptions<OpcionesTienda> tienda, ILogger<AgenteClaude> log) : IAgenteIa
 {
+    /// <summary>Máximo de idas y vueltas con herramientas por mensaje del cliente: evita bucles y gasto sin control.</summary>
+    public const int MaxVueltas = 4;
+
     public static string Instrucciones(OpcionesTienda t)
     {
         var web = t.UrlWeb.TrimEnd('/');
@@ -56,6 +59,9 @@ public sealed partial class AgenteClaude(
             - Usa SOLO el catálogo de abajo para productos, precios, tallas y disponibilidad. No inventes productos, precios, medidas, materiales, garantías, promociones ni plazos. Los precios están en soles (S/).
             - Cuando recomiendes un producto, da su nombre, su precio y su enlace: la dirección completa tal cual aparece en el catálogo, sola, sin corchetes ni formato de enlace.
             - Si un producto o talla está agotado, dilo y sugiere uno parecido disponible.
+            - Antes de asegurar que un producto o una talla está disponible, usa la herramienta consultar_stock: el catálogo puede tener hasta una hora de antigüedad.
+            - Si el cliente quiere saber cuánto pagaría (un producto con cantidad, o varios), usa la herramienta armar_pedido y da el total que devuelve. Nunca sumes ni multipliques precios tú. Si a un producto con tallas le falta la talla, pregúntala antes.
+            - Después de armar el pedido, explica que es un total referencial sin envío y cómo completar la compra (ver CÓMO SE COMPRA). Tú no confirmas pedidos.
             - Si buscan algo que no está en el catálogo, di que no lo ves en la tienda en línea y que la tienda física puede tenerlo: para confirmarlo, {t.Derivacion}.
             - Para elegir la talla, explica en general cómo se suele medir solo si lo sabes con seguridad, y recomienda confirmar la talla con la tienda antes de comprar.
             - No eres médico: no diagnostiques ni indiques tratamientos. Puedes decir para qué se usa en general un producto según su descripción. Si el cliente describe dolor fuerte, una lesión, una cirugía o síntomas que empeoran, recomienda que lo vea un médico o traumatólogo.
@@ -70,37 +76,61 @@ public sealed partial class AgenteClaude(
     public async Task<string> ResponderAsync(IReadOnlyList<Turno> conversacion, CancellationToken ct)
     {
         var productos = await catalogo.ObtenerAsync(ct);
-        var r = await cliente.Messages.Create(new MessageCreateParams
-        {
-            Model = opciones.Value.Modelo,
-            MaxTokens = 4096, // Incluye el razonamiento interno; las respuestas son de pocas líneas.
-            System = new List<TextBlockParam>
+        List<TextBlockParam> sistema =
+        [
+            new() { Text = Instrucciones(tienda.Value) },
+            new()
             {
-                new() { Text = Instrucciones(tienda.Value) },
-                new()
-                {
-                    Text = "CATÁLOGO DE LA TIENDA EN LÍNEA (nombre [código] | precio y disponibilidad, o tallas | descripción | enlace)\n\n"
-                        + CatalogoTienda.ATexto(productos),
-                    // Instrucciones + catálogo quedan en caché: los mensajes siguientes los leen a 1/10 del precio.
-                    CacheControl = new CacheControlEphemeral()
-                }
-            },
-            Messages = [.. conversacion.Select(t => t.EsDelCliente
-                ? (MessageParam)new UserMessageParam { Content = t.Texto }
-                : new AssistantMessageParam { Content = t.Texto })],
-            // En un chat importa responder rápido; las consultas son sencillas.
-            OutputConfig = new OutputConfig { Effort = Effort.Low }
-        }, ct);
-        log.LogInformation("IA: {Entrada} tokens de entrada ({Cache} desde caché), {Salida} de salida, fin: {Fin}",
-            r.Usage.InputTokens, r.Usage.CacheReadInputTokens, r.Usage.OutputTokens, r.StopReason?.Raw());
+                Text = "CATÁLOGO DE LA TIENDA EN LÍNEA (nombre (id) [código] | precio y disponibilidad, o tallas | descripción | enlace)\n\n"
+                    + CatalogoTienda.ATexto(productos),
+                // Herramientas + instrucciones + catálogo quedan en caché: las llamadas siguientes los leen a 1/10 del precio.
+                CacheControl = new CacheControlEphemeral()
+            }
+        ];
+        List<MessageParam> mensajes = [.. conversacion.Select(t => t.EsDelCliente
+            ? (MessageParam)new UserMessageParam { Content = t.Texto }
+            : new AssistantMessageParam { Content = t.Texto })];
 
-        // Claude Haiku 5.5 no tiene reintento automático con otro modelo: se responde con un texto fijo.
-        if (r.StopReason == StopReason.Refusal)
-            return "Sobre eso no puedo ayudarte por aquí. ¿Tienes alguna consulta sobre nuestros productos?";
+        // Function calling: si la IA pide una herramienta, el backend la ejecuta, le devuelve el resultado
+        // y la IA vuelve a responder, hasta que contesta con texto.
+        for (var vuelta = 0; vuelta < MaxVueltas; vuelta++)
+        {
+            var r = await cliente.Messages.Create(new MessageCreateParams
+            {
+                Model = opciones.Value.Modelo,
+                MaxTokens = 4096, // Incluye el razonamiento interno; las respuestas son de pocas líneas.
+                System = sistema,
+                Messages = [.. mensajes],
+                Tools = [.. HerramientasTienda.Definiciones.Select(h => (ToolUnion)h)],
+                // En un chat importa responder rápido; las consultas son sencillas.
+                OutputConfig = new OutputConfig { Effort = Effort.Low }
+            }, ct);
+            log.LogInformation("IA: {Entrada} tokens de entrada ({Cache} desde caché), {Salida} de salida, fin: {Fin}",
+                r.Usage.InputTokens, r.Usage.CacheReadInputTokens, r.Usage.OutputTokens, r.StopReason?.Raw());
 
-        // La respuesta puede traer bloques de razonamiento antes del texto: se toman solo los de texto.
-        var texto = string.Concat(r.Content.Select(b => b.Value).OfType<TextBlock>().Select(b => b.Text)).Trim();
-        return texto != "" ? ParaWhatsApp(texto) : throw new InvalidOperationException("La IA devolvió una respuesta vacía.");
+            // Claude Haiku 5.5 no tiene reintento automático con otro modelo: se responde con un texto fijo.
+            if (r.StopReason == StopReason.Refusal)
+                return "Sobre eso no puedo ayudarte por aquí. ¿Tienes alguna consulta sobre nuestros productos?";
+
+            if (r.StopReason != StopReason.ToolUse)
+            {
+                // La respuesta puede traer bloques de razonamiento antes del texto: se toman solo los de texto.
+                var texto = string.Concat(r.Content.Select(b => b.Value).OfType<TextBlock>().Select(b => b.Text)).Trim();
+                return texto != "" ? ParaWhatsApp(texto) : throw new InvalidOperationException("La IA devolvió una respuesta vacía.");
+            }
+
+            // La respuesta de la IA se reenvía intacta (incluido su razonamiento), como exige la API,
+            // y después los resultados de cada herramienta que pidió.
+            mensajes.Add(new AssistantMessageParam { Content = r.Content.Select(b => new ContentBlockParam(b.Json)).ToList() });
+            List<ContentBlockParam> resultados = [];
+            foreach (var uso in r.Content.Select(b => b.Value).OfType<ToolUseBlock>())
+            {
+                var (contenido, esError) = await herramientas.EjecutarAsync(uso.Name, uso.Input, ct);
+                resultados.Add(new ToolResultBlockParam { ToolUseID = uso.ID, Content = contenido, IsError = esError });
+            }
+            mensajes.Add(new UserMessageParam { Content = resultados });
+        }
+        throw new InvalidOperationException("La IA superó el máximo de llamadas a herramientas.");
     }
 
     /// <summary>WhatsApp usa *negrita*, no **negrita**, y no entiende los enlaces de Markdown.</summary>

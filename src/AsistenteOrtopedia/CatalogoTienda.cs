@@ -17,6 +17,9 @@ public sealed record Producto(
 public interface ICatalogo
 {
     Task<IReadOnlyList<Producto>> ObtenerAsync(CancellationToken ct);
+
+    /// <summary>Un producto con su precio y stock de este momento, sin caché. Null si no existe.</summary>
+    Task<Producto?> ConsultarAhoraAsync(int id, CancellationToken ct);
 }
 
 /// <summary>
@@ -59,6 +62,20 @@ public sealed partial class CatalogoTienda(
         {
             _turno.Release();
         }
+    }
+
+    public async Task<Producto?> ConsultarAhoraAsync(int id, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(id);
+        var http = fabrica.CreateClient(NombreCliente);
+        var raiz = opciones.Value.UrlWeb.TrimEnd('/') + "/wp-json/wc/store/v1/products";
+        using var r = await http.GetAsync($"{raiz}/{id}", ct);
+        if (r.StatusCode == HttpStatusCode.NotFound) return null;
+        r.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await r.Content.ReadAsStreamAsync(ct));
+        if (doc.RootElement.ValueKind != JsonValueKind.Object || Entero(doc.RootElement, "id") != id) return null;
+        var variaciones = await LeerTodoAsync(http, $"{raiz}?type=variation&parent={id}&", ct);
+        return Construir([doc.RootElement], variaciones).FirstOrDefault();
     }
 
     private async Task<IReadOnlyList<Producto>> DescargarAsync(CancellationToken ct)
@@ -120,7 +137,7 @@ public sealed partial class CatalogoTienda(
         return lista;
     }
 
-    /// <summary>El catálogo como texto para las instrucciones de la IA, con el mismo formato que el chat de la web.</summary>
+    /// <summary>El catálogo como texto para las instrucciones de la IA. El id permite pedir las herramientas.</summary>
     public static string ATexto(IEnumerable<Producto> productos)
     {
         var sb = new StringBuilder();
@@ -129,7 +146,7 @@ public sealed partial class CatalogoTienda(
             sb.Append("\n## ").Append(grupo.Key).Append('\n');
             foreach (var p in grupo.OrderBy(p => p.Nombre, StringComparer.Ordinal))
             {
-                sb.Append("- ").Append(p.Nombre);
+                sb.Append("- ").Append(p.Nombre).Append(" (id ").Append(p.Id).Append(')');
                 if (p.Codigo != "") sb.Append(" [Cód. ").Append(p.Codigo).Append(']');
                 sb.Append(" | ");
                 if (p.Tallas.Count > 0)

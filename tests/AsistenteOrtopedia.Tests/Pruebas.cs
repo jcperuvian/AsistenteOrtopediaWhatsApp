@@ -23,7 +23,14 @@ public sealed class CatalogoFijo : ICatalogo
         new(3, "BASTÓN DE ALUMINIO", "", "https://tienda.test/producto/baston/", "AYUDAS", 49.9m, true, [], "")
     ];
 
+    /// <summary>Simula que la web no responde a la consulta en vivo.</summary>
+    public bool WebCaida { get; set; }
+
     public Task<IReadOnlyList<Producto>> ObtenerAsync(CancellationToken ct) => Task.FromResult(Productos);
+
+    public Task<Producto?> ConsultarAhoraAsync(int id, CancellationToken ct) => WebCaida
+        ? Task.FromException<Producto?>(new HttpRequestException("caída"))
+        : Task.FromResult(Productos.FirstOrDefault(p => p.Id == id));
 }
 
 public sealed class Aplicacion(params (string Clave, string Valor)[] ajustes) : WebApplicationFactory<Program>
@@ -200,9 +207,19 @@ public class AgenteClaudeTests
          "stop_reason":"{{{fin}}}","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}
         """;
 
-    private static AgenteClaude Crear(HttpFalso h) => new(
-        new AnthropicClient { ApiKey = "prueba", HttpClient = new HttpClient(h) }, new CatalogoFijo(),
-        Options.Create(new OpcionesIa()), Options.Create(new OpcionesTienda()), NullLogger<AgenteClaude>.Instance);
+    private static AgenteClaude Crear(HttpFalso h)
+    {
+        var catalogo = new CatalogoFijo();
+        return new(new AnthropicClient { ApiKey = "prueba", HttpClient = new HttpClient(h) }, catalogo,
+            new HerramientasTienda(catalogo, NullLogger<HerramientasTienda>.Instance),
+            Options.Create(new OpcionesIa()), Options.Create(new OpcionesTienda()), NullLogger<AgenteClaude>.Instance);
+    }
+
+    private const string Pedido = """
+        {"type":"thinking","thinking":"","signature":"firma"},
+        {"type":"tool_use","id":"toolu_1","name":"armar_pedido",
+         "input":{"lineas":[{"producto_id":1,"talla":"m","cantidad":2},{"producto_id":3,"cantidad":1}]}}
+        """;
 
     [Fact]
     public async Task Envia_instrucciones_y_catalogo_en_cache_y_adapta_el_formato()
@@ -218,10 +235,11 @@ public class AgenteClaudeTests
         var cuerpo = http.Solicitudes[0].Cuerpo;
         Assert.Equal("claude-haiku-5-5", cuerpo.GetProperty("model").GetString());
         Assert.Equal("low", cuerpo.GetProperty("output_config").GetProperty("effort").GetString());
-        Assert.False(cuerpo.TryGetProperty("tools", out _));
+        Assert.Equal(["consultar_stock", "armar_pedido"],
+            cuerpo.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()));
         var sistema = cuerpo.GetProperty("system");
         Assert.Contains("ORTOPEDIA PAZLEY VIDA", sistema[0].GetProperty("text").GetString());
-        Assert.Contains("FAJA LUMBAR CON SOPORTE [Cód. 0101] | M: S/ 85.00; L: S/ 85.00 (agotado)", sistema[1].GetProperty("text").GetString());
+        Assert.Contains("FAJA LUMBAR CON SOPORTE (id 1) [Cód. 0101] | M: S/ 85.00; L: S/ 85.00 (agotado)", sistema[1].GetProperty("text").GetString());
         Assert.Equal("ephemeral", sistema[1].GetProperty("cache_control").GetProperty("type").GetString());
         var mensajes = cuerpo.GetProperty("messages");
         Assert.Equal(3, mensajes.GetArrayLength());
@@ -229,10 +247,108 @@ public class AgenteClaudeTests
     }
 
     [Fact]
+    public async Task Ejecuta_la_herramienta_que_pide_la_IA_y_le_devuelve_el_resultado()
+    {
+        var http = new HttpFalso(Respuesta("tool_use", Pedido),
+            Respuesta("end_turn", """{"type":"text","text":"Serían **S/ 219.90** en total."}"""));
+
+        Assert.Equal("Serían *S/ 219.90* en total.", await Crear(http).ResponderAsync([new(true, "2 fajas M y un bastón")], default));
+
+        Assert.Equal(2, http.Solicitudes.Count);
+        var mensajes = http.Solicitudes[1].Cuerpo.GetProperty("messages");
+        Assert.Equal(3, mensajes.GetArrayLength());
+        // La respuesta de la IA vuelve intacta, con su razonamiento y su pedido de herramienta.
+        var asistente = mensajes[1].GetProperty("content");
+        Assert.Equal("thinking", asistente[0].GetProperty("type").GetString());
+        Assert.Equal("toolu_1", asistente[1].GetProperty("id").GetString());
+        // El total lo calcula el backend: 2 × S/ 85.00 + S/ 49.90.
+        var resultado = mensajes[2].GetProperty("content")[0];
+        Assert.Equal("tool_result", resultado.GetProperty("type").GetString());
+        Assert.Equal("toolu_1", resultado.GetProperty("tool_use_id").GetString());
+        Assert.False(resultado.TryGetProperty("is_error", out var e) && e.GetBoolean());
+        var json = JsonDocument.Parse(resultado.GetProperty("content").GetString()!).RootElement;
+        Assert.Equal("S/ 219.90", json.GetProperty("total").GetString());
+        Assert.Equal("S/ 170.00", json.GetProperty("lineas")[0].GetProperty("subtotal").GetString());
+        Assert.Equal("M", json.GetProperty("lineas")[0].GetProperty("talla").GetString());
+    }
+
+    [Fact]
+    public async Task Corta_si_la_IA_pide_herramientas_sin_fin()
+    {
+        var http = new HttpFalso([.. Enumerable.Repeat(Respuesta("tool_use", Pedido), AgenteClaude.MaxVueltas)]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Crear(http).ResponderAsync([new(true, "x")], default));
+        Assert.Equal(AgenteClaude.MaxVueltas, http.Solicitudes.Count);
+    }
+
+    [Fact]
     public async Task Si_la_IA_se_niega_responde_un_texto_fijo()
     {
         var http = new HttpFalso(Respuesta("refusal", ""));
         Assert.Contains("no puedo ayudarte", await Crear(http).ResponderAsync([new(true, "x")], default));
+    }
+}
+
+public class HerramientasTests
+{
+    private readonly CatalogoFijo _catalogo = new();
+    private HerramientasTienda Crear() => new(_catalogo, NullLogger<HerramientasTienda>.Instance);
+
+    private static Dictionary<string, JsonElement> Args(string json) =>
+        JsonDocument.Parse(json).RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
+
+    [Fact]
+    public async Task Consultar_stock_da_la_talla_pedida_con_datos_de_la_web()
+    {
+        var (r, error) = await Crear().EjecutarAsync("consultar_stock", Args("""{"producto_id":1,"talla":"l"}"""), default);
+        Assert.False(error);
+        var json = JsonDocument.Parse(r).RootElement;
+        var talla = Assert.Single(json.GetProperty("tallas").EnumerateArray());
+        Assert.Equal("L", talla.GetProperty("talla").GetString());
+        Assert.False(talla.GetProperty("disponible").GetBoolean());
+        Assert.Equal("web, en este momento", json.GetProperty("fuente").GetString());
+    }
+
+    [Fact]
+    public async Task Si_la_web_no_responde_usa_la_copia_y_lo_avisa()
+    {
+        _catalogo.WebCaida = true;
+        var (r, error) = await Crear().EjecutarAsync("consultar_stock", Args("""{"producto_id":3}"""), default);
+        Assert.False(error);
+        Assert.Contains("copia del catálogo", JsonDocument.Parse(r).RootElement.GetProperty("fuente").GetString());
+    }
+
+    [Theory]
+    [InlineData("""{"producto_id":99}""", "no hay ningún producto con id 99")]
+    [InlineData("""{"producto_id":"1"}""", "producto_id válido")]
+    [InlineData("""{"producto_id":1,"talla":"XXL"}""", "no tiene la talla XXL. Sus tallas son: M, L")]
+    public async Task Consultar_stock_valida_los_argumentos(string args, string mensaje)
+    {
+        var (r, error) = await Crear().EjecutarAsync("consultar_stock", Args(args), default);
+        Assert.True(error);
+        Assert.Contains(mensaje, r, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("""{"lineas":[{"producto_id":1,"cantidad":1}]}""", "necesita talla (M, L)")]
+    [InlineData("""{"lineas":[{"producto_id":1,"talla":"L","cantidad":1}]}""", "talla L está agotado")]
+    [InlineData("""{"lineas":[{"producto_id":2,"cantidad":1}]}""", "RODILLERA ARTICULADA está agotado")]
+    [InlineData("""{"lineas":[{"producto_id":3,"cantidad":0}]}""", "cantidad debe ser de 1 a 20")]
+    [InlineData("""{"lineas":[{"producto_id":3,"cantidad":1.5}]}""", "cantidad debe ser de 1 a 20")]
+    [InlineData("""{"lineas":[]}""", "de 1 a 10 productos")]
+    [InlineData("""{}""", "Falta la lista")]
+    public async Task Armar_pedido_rechaza_lo_que_no_se_puede_vender(string args, string mensaje)
+    {
+        var (r, error) = await Crear().EjecutarAsync("armar_pedido", Args(args), default);
+        Assert.True(error);
+        Assert.Contains(mensaje, r);
+    }
+
+    [Fact]
+    public async Task Una_herramienta_desconocida_es_un_error()
+    {
+        var (r, error) = await Crear().EjecutarAsync("borrar_todo", Args("{}"), default);
+        Assert.True(error);
+        Assert.Contains("no existe", r);
     }
 }
 
@@ -266,11 +382,13 @@ public sealed class WebFalsa : HttpMessageHandler
     public Dictionary<string, (string Json, int Paginas)> Paginas { get; } = [];
     public bool Caida { get; set; }
     public List<string> Pedidas { get; } = [];
+    public HashSet<string> NoExisten { get; } = [];
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage s, CancellationToken ct)
     {
         var url = s.RequestUri!.PathAndQuery;
         Pedidas.Add(url);
+        if (NoExisten.Contains(url)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         if (Caida || !Paginas.TryGetValue(url, out var p)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
         var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(p.Json, Encoding.UTF8, "application/json") };
         r.Headers.Add("X-WP-TotalPages", p.Paginas.ToString());
@@ -335,8 +453,8 @@ public class CatalogoTiendaTests
         Assert.False(lista[1].Disponible);
 
         var texto = CatalogoTienda.ATexto(lista);
-        Assert.Contains("- FAJA [Cód. S1] | M: S/ 85.00; L: S/ 90.00 (agotado) | Uso diario & cómodo. | https://tienda.test/p/1/", texto);
-        Assert.Contains("- BASTÓN [Cód. S2] | S/ 129.90 | agotado", texto);
+        Assert.Contains("- FAJA (id 1) [Cód. S1] | M: S/ 85.00; L: S/ 90.00 (agotado) | Uso diario & cómodo. | https://tienda.test/p/1/", texto);
+        Assert.Contains("- BASTÓN (id 2) [Cód. S2] | S/ 129.90 | agotado", texto);
     }
 
     [Fact]
@@ -352,6 +470,23 @@ public class CatalogoTiendaTests
         web.Caida = true;
         reloj.Ahora = reloj.Ahora.AddMinutes(61);
         Assert.Equal(2, (await catalogo.ObtenerAsync(default)).Count);
+    }
+
+    [Fact]
+    public async Task Consulta_un_producto_en_vivo_sin_usar_la_copia()
+    {
+        var (catalogo, web, _) = Crear();
+        web.Paginas[$"{Ruta}/1"] = (Producto(1, "FAJA", "variable", true), 1);
+        web.Paginas[$"{Ruta}?type=variation&parent=1&per_page=100&page=1"] = ($"[{Variacion(10, 1, "M", false, "8500")}]", 1);
+
+        var faja = await catalogo.ConsultarAhoraAsync(1, default);
+
+        Assert.NotNull(faja);
+        Assert.False(Assert.Single(faja.Tallas).Disponible);
+        Assert.False(faja.Disponible);
+        Assert.DoesNotContain(web.Pedidas, u => u.Contains("page=1") && !u.Contains("parent")); // No descargó el catálogo.
+        web.NoExisten.Add($"{Ruta}/7");
+        Assert.Null(await catalogo.ConsultarAhoraAsync(7, default)); // 404: el producto no existe.
     }
 
     [Fact]

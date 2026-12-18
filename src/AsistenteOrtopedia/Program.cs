@@ -39,6 +39,7 @@ builder.Services.AddHttpClient(CatalogoTienda.NombreCliente, c =>
     c.DefaultRequestHeaders.UserAgent.ParseAdd("AsistenteOrtopedia/1.0");
 });
 builder.Services.AddSingleton<ICatalogo, CatalogoTienda>();
+builder.Services.AddSingleton<HerramientasTienda>();
 
 if (whatsApp.Simulado)
 {

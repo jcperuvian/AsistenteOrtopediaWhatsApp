@@ -8,6 +8,8 @@ catálogo real de la tienda en línea.
 WhatsApp → Meta → POST /webhook → valida firma → guarda en SQLite → cola
                                                                      ↓
 WhatsApp ← Meta ← Cloud API ← respuesta ← Claude ← catálogo (Store API de pazleyvida.com, solo lectura)
+                                              ⇅
+                         consultar_stock · armar_pedido (backend)
 ```
 
 La web no se modifica: el catálogo se lee de la Store API pública de WooCommerce (`/wp-json/wc/store/v1/products`),
@@ -19,11 +21,12 @@ se sigue usando la última copia.
 - **Caso real**: asistente para una tienda de productos ortopédicos; está desplegado en Azure App Service y conectado a WhatsApp con el número de prueba de Meta.
 - **WhatsApp Cloud API**: webhook de verificación y recepción, envío de respuestas y manejo de reintentos y duplicados de Meta.
 - **Integración con un sistema existente sin modificarlo**: lee el catálogo (66 productos con tallas, precios y stock) de la API pública de WooCommerce, con caché y respaldo si la web no responde.
+- **Function calling**: la IA pide al backend `consultar_stock` (precio y stock al momento) y `armar_pedido` (total calculado por el backend, no por el modelo); cada argumento se valida.
 - **Diseño del asistente**: instrucciones de sistema, derivación a una persona, formato adaptado a WhatsApp, caché de prompts para bajar costos y modo de respaldo por palabras clave sin IA.
 - **Control de abuso y costos**: límites de mensajes por usuario (por hora y por día) y un tope diario global.
 - **Seguridad**: firma HMAC-SHA256 del webhook (`X-Hub-Signature-256`) con comparación en tiempo constante, claves fuera del código (user-secrets en local, ajustes de App Service en Azure), sin tokens en los logs.
 - **Protección de datos**: página `/privacidad`, borrado automático de mensajes antiguos y comando «BORRAR MIS DATOS».
-- **Pruebas automáticas** (xUnit) del webhook, la firma, los límites, el agente, la lectura del catálogo y la privacidad.
+- **Pruebas automáticas** (xUnit) del webhook, la firma, los límites, el agente, la lectura del catálogo, las herramientas y la privacidad.
 
 **Tecnologías:** C# · ASP.NET Core 10 · Entity Framework Core + SQLite · SDK oficial de Anthropic (Claude Haiku) · WhatsApp Cloud API · WooCommerce Store API · Azure App Service · xUnit
 
@@ -47,7 +50,8 @@ Pruebas automáticas: `dotnet test`
 | `WebhookWhatsApp.cs` | Paso 1: valida la firma, descarta duplicados, guarda y encola |
 | `ProcesadorMensajes.cs` | Paso 2: en segundo plano, aplica los límites y pide la respuesta a la IA con el contexto del chat |
 | `CatalogoTienda.cs` | Lee productos, tallas, precios y stock de la web y los convierte en texto para la IA |
-| `AgenteIa.cs` | Datos de la tienda, instrucciones del asistente, llamada a Claude y modo demo |
+| `AgenteIa.cs` | Datos de la tienda, instrucciones del asistente, llamada a Claude con herramientas y modo demo |
+| `Herramientas.cs` | Las herramientas que la IA puede pedir (function calling) y la validación de sus argumentos |
 | `ClienteWhatsApp.cs` | Paso 3: envía la respuesta por Cloud API |
 | `Simulador.cs` | Página de prueba local |
 | `Privacidad.cs` | Página `/privacidad` y borrado de mensajes antiguos |
@@ -119,6 +123,13 @@ actualizarla. `-Responsable` y `-Contacto` se ven en `/privacidad`.
 - **Mensajes pendientes guardados**: si el servidor se reinicia, se retoman.
 - **Catálogo en las instrucciones, no en una herramienta**: con unos 70 productos cabe entero, la IA compara mejor y el
   caché de prompt lo abarata. Si el catálogo crece mucho, convendría una herramienta de búsqueda.
+- **Herramientas para lo que debe ser exacto** (function calling, en `Herramientas.cs`):
+  - `consultar_stock` consulta en la web, en ese momento, el precio y el stock de un producto y sus tallas, porque el
+    catálogo de las instrucciones puede tener hasta una hora. Si la web no responde, usa la copia y se lo dice a la IA.
+  - `armar_pedido` arma el resumen con subtotales y total. **La IA no suma precios**: el total sale del backend, que
+    además rechaza tallas inexistentes o agotadas, productos sin precio y cantidades fuera de 1 a 20.
+  - Los argumentos los escribe el modelo, así que se validan como cualquier entrada externa; los errores vuelven como
+    `tool_result` con `is_error`, para que la IA se los explique al cliente. Como mucho 4 vueltas por mensaje.
 - **Límites por cliente**: 15 mensajes por hora y 40 por día por cliente, y 1500 al día en total (`Ia:LimiteHora`,
   `Ia:LimiteDia`, `Ia:LimiteTotalDia`). Pasado el límite se responde un aviso fijo, sin llamar a la IA.
 - **Usuarios sin número visible**: se responde a su identificador (BSUID) cuando ocultan el teléfono.
